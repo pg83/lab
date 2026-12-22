@@ -39,7 +39,7 @@ bin/smart/mon/tools
 bin/fixits(delay=10)
 bin/minio/iam/reconcile
 bin/auto/update(user=ix)
-bin/kernel/gengrub(kernel_boot_flags=rootwait)
+bin/kernel/gengrub(kernel_boot_flags=rootwait=60 panic=10)
 
 set/fs
 bin/nilfs/tools
