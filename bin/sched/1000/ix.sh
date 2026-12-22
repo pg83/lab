@@ -5,6 +5,7 @@
 {% block run_deps %}
 bin/sched/smart(delay=1000)
 bin/sched/disk/stat(delay=1000)
+bin/sched/disk/park(delay=1000)
 bin/sched/df(delay=1000)
 bin/sched/ip/diag(delay=1000)
 bin/sched/xfs/info(delay=1000)
