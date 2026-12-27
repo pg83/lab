@@ -1,0 +1,108 @@
+--- a/serve.go
++++ b/serve.go
+@@ -225,6 +225,11 @@
+ func backendEnv(r *http.Request, cacheDir, repo, subpath string, env Env) []string {
+ 	out := []string{
+ 		"PATH=" + os.Getenv("PATH"),
++		// These caches mirror S3 packs. A detached repack can leave
++		// temporary files behind. Override existing bare repos too.
++		"GIT_CONFIG_COUNT=1",
++		"GIT_CONFIG_KEY_0=receive.autogc",
++		"GIT_CONFIG_VALUE_0=false",
+ 		"GIT_PROJECT_ROOT=" + filepath.Dir(cacheDir),
+ 		"GIT_HTTP_EXPORT_ALL=1",
+ 		"PATH_INFO=/" + repo + ".git" + subpath,
+--- a/hook.go
++++ b/hook.go
+@@ -130,14 +130,12 @@
+ 		}
+ 
+ 		for _, e := range entries {
+-			name := e.Name()
++			base, ok := strings.CutSuffix(e.Name(), ".pack")
+ 
+-			if !strings.HasSuffix(name, ".pack") {
++			if !ok || !finalPack.MatchString(base) {
+ 				continue
+ 			}
+ 
+-			base := strings.TrimSuffix(name, ".pack")
+-
+ 			if _, ok := remoteSet[base]; ok {
+ 				continue
+ 			}
+--- a/pack.go
++++ b/pack.go
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"regexp"
+ 	"strings"
+ 
+ 	"github.com/go-git/go-billy/v5"
+@@ -16,6 +17,10 @@
+ 	"github.com/go-git/go-git/v5/storage/filesystem"
+ )
+ 
++// Git repack also writes .tmp-<pid>-pack-<hash>.* in the same directory.
++// Only final Git pack names can be shared between caches.
++var finalPack = regexp.MustCompile(`^pack-([0-9a-f]{40}|[0-9a-f]{64})$`)
++
+ // repackMain implements `ogorod repack <repo>`:
+ //
+ //  1. Stream every loose object from S3 into an in-memory git
+@@ -183,7 +188,7 @@
+ 	}
+ 
+ 	for _, e := range entries {
+-		if !strings.HasSuffix(e.Name(), ".idx") {
++		if base, ok := strings.CutSuffix(e.Name(), ".idx"); !ok || !finalPack.MatchString(base) {
+ 			continue
+ 		}
+ 
+--- a/s3.go
++++ b/s3.go
+@@ -203,7 +203,10 @@
+ 		Prefix: &s.packPrefix,
+ 	})
+ 
+-	seen := make(map[string]struct{})
++	// Older hooks uploaded temporary files. Ignore them on cache refill
++	// and let a retried push finish any partially uploaded pair.
++	type pair struct{ pack, idx bool }
++	seen := make(map[string]pair)
+ 
+ 	for pager.HasMorePages() {
+ 		page := Throw2(pager.NextPage(ctx))
+@@ -214,18 +217,24 @@
+ 			}
+ 
+ 			name := strings.TrimPrefix(*obj.Key, s.packPrefix)
++			base, ext, ok := strings.Cut(name, ".")
+ 
+-			if strings.HasSuffix(name, ".pack") {
+-				seen[strings.TrimSuffix(name, ".pack")] = struct{}{}
+-			} else if strings.HasSuffix(name, ".idx") {
+-				seen[strings.TrimSuffix(name, ".idx")] = struct{}{}
++			if !ok || !finalPack.MatchString(base) {
++				continue
+ 			}
++
++			p := seen[base]
++			p.pack = p.pack || ext == "pack"
++			p.idx = p.idx || ext == "idx"
++			seen[base] = p
+ 		}
+ 	}
+ 
+ 	out := make([]string, 0, len(seen))
+-	for n := range seen {
+-		out = append(out, n)
++	for n, p := range seen {
++		if p.pack && p.idx {
++			out = append(out, n)
++		}
+ 	}
+ 
+ 	return out

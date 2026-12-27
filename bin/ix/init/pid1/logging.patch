@@ -1,0 +1,89 @@
+--- a/m.cpp
++++ b/m.cpp
+@@ -22,10 +22,16 @@
+ using namespace stl;
+ 
+ namespace {
+-    static inline auto& e() {
+-        static auto res = new sysE;
+-
+-        return *res;
++    static void logLine(auto format) noexcept {
++        try {
++            StringBuilder line;
++            format(line);
++            line << endL;
++            stderrStream().write(line.data(), line.length());
++        } catch (...) {
++            // PID 1 must keep supervising even when its log filesystem is full.
++            // Never report a logging error through the same stream.
++        }
+     }
+ 
+     static Buffer readf(Buffer& path) {
+@@ -93,10 +99,9 @@
+                         usleep(10000);
+                     } while (getpid() == 1 && killStale() > 0);
+                 } catch (...) {
+-                    e() << StringView(u8"step error ")
+-                        << Exception::current()
+-                        << endL
+-                        << flsH;
++                    logLine([&](auto& out) {
++                        out << StringView(u8"step error ") << Exception::current();
++                    });
+                 }
+ 
+                 sleep(1);
+@@ -130,12 +135,9 @@
+ 
+                     cur[md5] = true;
+                 } catch (...) {
+-                    e() << StringView(u8"skip ")
+-                        << StringView(pb)
+-                        << StringView(u8": ")
+-                        << Exception::current()
+-                        << endL
+-                        << flsH;
++                    logLine([&](auto& out) {
++                        out << StringView(u8"skip ") << StringView(pb) << StringView(u8": ") << Exception::current();
++                    });
+                 }
+             });
+ 
+@@ -152,15 +154,13 @@
+                     running.erase(*procId);
+                     pids.erase(pid);
+ 
+-                    e() << StringView(u8"complete ")
+-                        << pid
+-                        << endL
+-                        << flsH;
++                    logLine([&](auto& out) {
++                        out << StringView(u8"complete ") << pid;
++                    });
+                 } else {
+-                    e() << StringView(u8"unknown pid ")
+-                        << pid
+-                        << endL
+-                        << flsH;
++                    logLine([&](auto& out) {
++                        out << StringView(u8"unknown pid ") << pid;
++                    });
+                 }
+             }
+         }
+@@ -180,10 +180,9 @@
+ 
+                     kill(pid, SIGKILL);
+ 
+-                    e() << StringView(u8"stale pid ")
+-                        << pid
+-                        << endL
+-                        << flsH;
++                    logLine([&](auto& out) {
++                        out << StringView(u8"stale pid ") << pid;
++                    });
+                 }
+             }
+ 

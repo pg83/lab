@@ -2992,6 +2992,7 @@ class OgorodServe:
     def pkgs(self):
         yield {'pkg': 'bin/ogorod'}
         yield {'pkg': 'bin/git/unwrap'}
+        yield {'pkg': 'bin/subreaper'}
 
         yield {
             'pkg': 'etc/lab/user/home',
@@ -3014,8 +3015,9 @@ class OgorodServe:
             'OGOROD_S3_BUCKET': 'ogorod',
         }
 
+        # Detached Git children belong to the server, not the mirror client.
         exec_into(
-            'ogorod', 'serve',
+            'subreaper', 'ogorod', 'serve',
             '--listen', f'{self.bind_addr}:{self.port}',
             '--cache-dir', self.cache_dir(),
             user=self.name(),
