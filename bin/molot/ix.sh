@@ -9,7 +9,7 @@ https://github.com/pg83/molot/archive/refs/tags/45.tar.gz
 {% endblock %}
 
 {% block go_sha %}
-32e94c60fc88fd85392fa210e08cef68b914183004425c7547949ccca85e7421
+d89c767a48234b2d2c28905d8d5fed8f2a346b06476a1e464928bc53344c9a17
 {% endblock %}
 
 {% block go_bins %}
