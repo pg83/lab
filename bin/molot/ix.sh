@@ -5,11 +5,11 @@ bin/go/lang/25
 {% endblock %}
 
 {% block go_url %}
-https://github.com/pg83/molot/archive/refs/tags/44.tar.gz
+https://github.com/pg83/molot/archive/refs/tags/45.tar.gz
 {% endblock %}
 
 {% block go_sha %}
-106ddc3fc644ab7d13fd587872e7c0667844758870f5efd2839418e13f3d9c37
+32e94c60fc88fd85392fa210e08cef68b914183004425c7547949ccca85e7421
 {% endblock %}
 
 {% block go_bins %}
