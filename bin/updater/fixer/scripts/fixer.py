@@ -18,8 +18,9 @@ Infrastructure failures do not spend an agent run.  The next cron cycle will
 retry them. Batcher runs directly and receives the task on stdin. Authentication
 is loaded from encrypted persistent etcd using the host-only wrapping key and
 materialized as auth.json inside this worker's private temporary directory.
-If batcher changes auth.json, the supervisor writes it back to etcd when
-batcher exits, including on failure.
+The supervisor relays batcher's JSONL journal and saves auth.json to etcd
+on each successful refresh. It also checks the file at exit in case the
+journal was interrupted after a rotation.
 Repository credentials are not present while the agent runs: the supervisor
 fetches /github/token only after Kimi exits, validates the agent's local
 commit, rebases it onto a concurrently advanced main when necessary,
@@ -417,7 +418,6 @@ def load_kimi_auth(env):
 
 def save_kimi_auth(auth, wrapping_key, seed_hash, env):
     encrypted = encrypt_kimi_auth(auth, wrapping_key, seed_hash)
-    log(f'save refreshed KIMI auth to etcd {KIMI_AUTH_ETCD_KEY}')
     etcd_env = dict(env)
     etcd_env['ETCDCTL_ENDPOINTS'] = env['ETCD_PERSIST_ENDPOINTS']
     result = subprocess.run(
@@ -432,6 +432,8 @@ def save_kimi_auth(auth, wrapping_key, seed_hash, env):
     if result.returncode != 0:
         sys.stderr.buffer.write(result.stderr)
         raise InfrastructureFailure('cannot save encrypted KIMI auth to etcd')
+
+    log(f'saved refreshed KIMI auth to etcd {KIMI_AUTH_ETCD_KEY}')
 
 
 def molot_env(base_env):
@@ -505,12 +507,10 @@ def failure_summary(path, limit=12):
     return '\n'.join(lines)
 
 
-def stop_build_process_group(proc):
-    """Stop the isolated IX/Molot process group and return its status."""
+def stop_process_group(proc):
+    """Stop an isolated build or repair process group and return its status."""
     if proc.poll() is not None:
         return proc.returncode
-
-    log(f'stop build process group {proc.pid} after first direct failure')
 
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -520,7 +520,7 @@ def stop_build_process_group(proc):
     try:
         return proc.wait(timeout=BUILD_STOP_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        log(f'build process group {proc.pid} ignored SIGTERM; sending SIGKILL')
+        log(f'process group {proc.pid} ignored SIGTERM; sending SIGKILL')
 
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -556,13 +556,14 @@ def run_build(repo, env):
                 clean = ANSI_RE.sub(b'', line)
 
                 if DIRECT_FAIL_MARKER in clean:
-                    returncode = stop_build_process_group(proc)
+                    log(f'stop build process group {proc.pid} after first direct failure')
+                    returncode = stop_process_group(proc)
                     break
 
         if returncode is None:
             returncode = proc.wait()
     except BaseException:
-        stop_build_process_group(proc)
+        stop_process_group(proc)
         raise
     finally:
         proc.stdout.close()
@@ -639,6 +640,23 @@ def kimi_command(repo, auth_path):
     )
 
 
+def is_auth_refresh(line):
+    # Avoid decoding large chat requests containing the entire conversation.
+    if b'"auth"' not in line:
+        return False
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+
+    return (
+        isinstance(event, dict)
+        and event.get('kind') == 'auth'
+        and event.get('direction') == 'response'
+        and event.get('status') == 200
+    )
+
+
 def run_kimi(repo, build_log, env):
     target = ' '.join(IX_TARGETS)
     revision = subprocess.check_output(
@@ -650,16 +668,45 @@ def run_kimi(repo, build_log, env):
     prompt = kimi_prompt(
         target, failure_summary(build_log), env=agent_env, cwd=repo,
     )
-    cmd = kimi_command(repo, kimi_home / 'auth.json')
+    auth_path = kimi_home / 'auth.json'
+    cmd = kimi_command(repo, auth_path)
     log(f'run batcher model={KIMI_MODEL} target={target}')
+    saved_auth = auth
 
-    try:
-        subprocess.run(cmd, cwd=repo, env=agent_env, input=prompt.encode(), check=True)
-    finally:
-        current = (kimi_home / 'auth.json').read_bytes()
-
-        if current != auth:
+    def persist_auth():
+        nonlocal saved_auth
+        current = auth_path.read_bytes()
+        if current != saved_auth:
             save_kimi_auth(current, wrapping_key, seed_hash, env)
+            saved_auth = current
+
+    with subprocess.Popen(
+        cmd, cwd=repo, env=agent_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        start_new_session=True,
+    ) as proc:
+        try:
+            # Batcher reads the complete prompt before starting its journal.
+            with proc.stdin:
+                proc.stdin.write(prompt.encode())
+
+            for line in proc.stdout:
+                try:
+                    # The auth event follows the atomic rename of auth.json.
+                    if is_auth_refresh(line):
+                        persist_auth()
+                finally:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+
+            returncode = proc.wait()
+        except BaseException:
+            stop_process_group(proc)
+            raise
+        finally:
+            persist_auth()
+
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, cmd)
 
     return revision
 

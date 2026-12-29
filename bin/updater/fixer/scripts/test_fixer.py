@@ -168,7 +168,7 @@ class FixerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.object(fixer.subprocess, 'Popen', return_value=proc), \
-             mock.patch.object(fixer, 'stop_build_process_group', return_value=-15) as stop, \
+             mock.patch.object(fixer, 'stop_process_group', return_value=-15) as stop, \
              mock.patch.object(fixer, 'stream_file'):
             repo = Path(td)
             returncode, build_log = fixer.run_build(repo, self.run_env())
@@ -181,13 +181,13 @@ class FixerTests(unittest.TestCase):
         )
         stop.assert_called_once_with(proc)
 
-    def test_stop_build_process_group_terminates_the_session(self):
+    def test_stop_process_group_terminates_the_session(self):
         proc = mock.Mock(pid=1234, returncode=None)
         proc.poll.return_value = None
         proc.wait.return_value = -signal.SIGTERM
 
         with mock.patch.object(fixer.os, 'killpg') as killpg:
-            returncode = fixer.stop_build_process_group(proc)
+            returncode = fixer.stop_process_group(proc)
 
         self.assertEqual(returncode, -signal.SIGTERM)
         killpg.assert_called_once_with(1234, signal.SIGTERM)
@@ -290,41 +290,96 @@ class FixerTests(unittest.TestCase):
             'persist:2379',
         )
 
-    def test_refreshed_auth_is_saved_even_when_kimi_fails(self):
-        auth = kimi_auth()
-        refreshed = kimi_auth('rotated')
-        key = bytes(range(32))
+    def test_only_successful_auth_responses_trigger_a_save(self):
+        for line in (
+            b'{"kind":"auth","direction":"request","status":200}',
+            b'{"kind":"auth","direction":"response","status":400}',
+            b'{"kind":"chat","direction":"response","status":200,"body":{"kind":"auth"}}',
+            b'["auth"]', b'{"kind":"auth",', b'\xff"auth"',
+        ):
+            self.assertFalse(fixer.is_auth_refresh(line), line)
 
-        def fail_after_rotation(cmd, **kwargs):
-            self.assertIn(b'Repair the failed IX package build.', kwargs['input'])
-            self.assertNotIn('wirez', cmd)
-            Path(cmd[cmd.index('-auth') + 1]).write_bytes(refreshed)
-            raise subprocess.CalledProcessError(1, 'batcher')
+    def run_fake_batcher(self, repo, script, save, journal):
+        repo.mkdir()
+        build_log = repo / '.fixer-build.log'
+        build_log.write_text('node failed: root\n')
+        initial = (kimi_auth(), bytes(range(32)), '1' * 64)
+        cmd = (sys.executable, '-c', script)
+        with mock.patch.object(fixer.subprocess, 'check_output', return_value='abc123\n'), \
+             mock.patch.object(fixer, 'load_kimi_auth', return_value=initial), \
+             mock.patch.object(fixer, 'save_kimi_auth', save), \
+             mock.patch.object(fixer, 'kimi_command', return_value=cmd), \
+             mock.patch.object(fixer.sys, 'stdout', buffer=journal):
+            return fixer.run_kimi(repo, build_log, self.run_env())
 
+    def test_each_rotation_is_saved_before_exit_and_journal_is_forwarded(self):
+        event = b'{"kind":"auth","direction":"response","status":200}\n'
+        noise = b'{"kind":"chat","body":"' + b'x' * 150000 + b'"}\ninvalid\xff\n'
+        journal = io.BytesIO()
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / 'ix'
-            repo.mkdir()
-            build_log = repo / '.fixer-build.log'
-            build_log.write_text('node failed: root\n')
+            saved = []
 
-            with mock.patch.object(
-                fixer.subprocess,
-                'check_output',
-                return_value='abc123\n',
-            ), mock.patch.object(
-                fixer,
-                'load_kimi_auth',
-                return_value=(auth, key, '1' * 64),
-            ), mock.patch.object(
-                fixer.subprocess,
-                'run',
-                side_effect=fail_after_rotation,
-            ), mock.patch.object(fixer, 'save_kimi_auth') as save:
-                with self.assertRaises(fixer.subprocess.CalledProcessError):
-                    fixer.run_kimi(repo, build_log, self.run_env())
+            def save(auth, key, seed, env):
+                saved.append(auth)
+                (repo / str(len(saved))).touch()
 
-            save.assert_called_once()
-            self.assertEqual(save.call_args.args[0], refreshed)
+            script = f"""
+import sys, time
+from pathlib import Path
+assert 'Repair the failed IX package build.' in sys.stdin.read()
+path = Path.home() / 'auth.json'
+for i, data in enumerate(({kimi_auth('first')!r}, {kimi_auth('second')!r}), 1):
+    sys.stdout.buffer.write(b'{{"kind":"chat","body":"' + b'x' * 150000 + b'"}}\\ninvalid\\xff\\n')
+    path.write_bytes(data)
+    sys.stdout.buffer.write({event!r} * 2)
+    sys.stdout.buffer.flush()
+    deadline = time.monotonic() + 5
+    while not Path(str(i)).exists():
+        assert time.monotonic() < deadline, 'rotation was not saved while running'
+        time.sleep(0.01)
+"""
+            self.assertEqual(self.run_fake_batcher(repo, script, save, journal), 'abc123')
+            self.assertEqual(saved, [kimi_auth('first'), kimi_auth('second')])
+            self.assertEqual(journal.getvalue(), (noise + event * 2) * 2)
+
+    def test_refreshed_auth_is_saved_even_when_kimi_fails_before_logging(self):
+        script = f"""
+import sys
+from pathlib import Path
+sys.stdin.read()
+(Path.home() / 'auth.json').write_bytes({kimi_auth('rotated')!r})
+sys.stdout.write('{{"kind":"auth",')
+sys.exit(7)
+"""
+        save = mock.Mock()
+        journal = io.BytesIO()
+        with tempfile.TemporaryDirectory() as td, self.assertRaises(subprocess.CalledProcessError) as err:
+            self.run_fake_batcher(Path(td) / 'ix', script, save, journal)
+        self.assertEqual(err.exception.returncode, 7)
+        self.assertEqual(journal.getvalue(), b'{"kind":"auth",')
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[0], kimi_auth('rotated'))
+
+    def test_failed_live_save_is_retried_at_shutdown_and_blocks_publication(self):
+        event = b'{"kind":"auth","direction":"response","status":200}\n'
+        script = f"""
+import sys, time
+from pathlib import Path
+sys.stdin.read()
+(Path.home() / 'auth.json').write_bytes({kimi_auth('rotated')!r})
+sys.stdout.buffer.write({event!r})
+sys.stdout.buffer.flush()
+time.sleep(10)
+"""
+        save = mock.Mock(side_effect=[fixer.InfrastructureFailure('etcd unavailable'), None])
+        journal = io.BytesIO()
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(
+            fixer.InfrastructureFailure, 'etcd unavailable',
+        ):
+            self.run_fake_batcher(Path(td) / 'ix', script, save, journal)
+        self.assertEqual(journal.getvalue(), event)
+        self.assertEqual([c.args[0] for c in save.call_args_list], [kimi_auth('rotated')] * 2)
 
     def test_kimi_agent_keeps_cluster_build_endpoints(self):
         env = self.run_env()
