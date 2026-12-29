@@ -18,17 +18,28 @@ for disk in /dev/sd?; do
     fi
 done
 
-mkdir -p /var/mnt/{{etcd_name}}
+exec timeout -s KILL 600s unshare -m sh -eu -s -- "$dev" <<'SAVE'
+umask 077
+dst=/var/mnt/{{etcd_name}}
+work=/var/mnt/{{etcd_name}}-snapshot
+mkdir -p "$dst" "$work"
+mount -t xfs "$1" "$dst"
 
-exec timeout -s KILL 600s unshare -m sh -eu -c "
-mount -t xfs ${dev} /var/mnt/{{etcd_name}}
-cd /var/mnt/{{etcd_name}}
+# Keep both files off the WAL disk. The private mount disappears even on SIGKILL.
+mount -t tmpfs -o mode=0700 tmpfs "$work"
+cd "$work"
 ETCDCTL_ENDPOINTS=http://127.0.0.1:{{etcd_port}} nice -n 19 etcdctl snapshot save snapshot.db > /dev/null
-nice -n 19 zstd -q -f -T0 --rm snapshot.db -o snapshot.db.zst.tmp
-sync -f snapshot.db.zst.tmp
-mv snapshot.db.zst.tmp snapshot.db.zst
-sync -f snapshot.db.zst
-"
+nice -n 19 zstd -q -T0 --rm snapshot.db -o snapshot.db.zst
+
+# Publish on XFS with one rename. Only sync the archive and its directory.
+cd "$dst"
+tmp=$(mktemp ./snapshot.db.zst.tmp.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cp "$work/snapshot.db.zst" "$tmp"
+sync "$tmp"
+mv -f "$tmp" snapshot.db.zst
+sync .
+SAVE
 EOF
 
 chmod +x ${out}/etc/sched/{{delay}}/{{etcd_name}}-snapshot.sh

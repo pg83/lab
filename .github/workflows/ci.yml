@@ -36,6 +36,9 @@ jobs:
       - name: SSH tunnels
         run: python3 -m unittest tst.test_ssh_tunnels
 
+      - name: Scheduled etcd snapshots
+        run: python3 -m unittest tst.test_etcd_snapshot
+
       - name: Artifact server
         run: python3 -m unittest tst.test_artifacts
 
