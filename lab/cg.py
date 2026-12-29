@@ -513,9 +513,10 @@ class SshTunnel:
 
 
 class SftpD:
-    def __init__(self, port, path):
+    def __init__(self, port, path, s3_endpoint):
         self.port = port
         self.path = path
+        self.s3_endpoint = s3_endpoint
 
     def users(self):
         return ['root', 'sftp_d']
@@ -549,7 +550,7 @@ class SftpD:
                 'sftpgo', 'portable',
                 '--config-file', conf,
                 '--s3-bucket', self.path,
-                '--s3-endpoint', 'http://127.0.0.1:8012/',
+                '--s3-endpoint', self.s3_endpoint,
                 '--s3-region', 'minio',
                 '--s3-access-key', get_key('/s3/iam/geesefs/key').decode().strip(),
                 '--s3-access-secret', get_key('/s3/iam/geesefs/secret').decode().strip(),
@@ -2341,7 +2342,9 @@ class Grafana:
         return 'grafana'
 
     def state_dir(self):
-        return f'/var/run/{self.name()}'
+        # A live UID change leaves the previous data, logs and plugins
+        # owned by the old account. Only the service directory is chowned.
+        return f'/var/run/{self.name()}/{os.getuid()}'
 
     def prom_port(self):
         # /metrics on main HTTP port; default ini has [metrics], no auth.
@@ -2404,6 +2407,7 @@ class Grafana:
     def run(self):
         # Wipe state every boot; config is fully provisioning-managed.
         s = self.state_dir()
+        os.makedirs(s, mode=0o700, exist_ok=True)
         shutil.rmtree(f'{s}/data', ignore_errors=True)
         os.makedirs(f'{s}/data/tmp', exist_ok=True)
 
@@ -3040,7 +3044,7 @@ class SecretsV2:
 
     def users(self):
         # users[0]=root: persdb needs CAP_SYS_ADMIN to read EFI vars.
-        return ['root', 'secrets_v2']
+        return ['root', self.name()]
 
     def pkgs(self):
         yield {'pkg': 'bin/secrets/v2'}
@@ -3053,7 +3057,7 @@ class SecretsV2:
             'ix_serve_secrets_v2',
             str(self.port),
             '/ix/realm/system/share/secrets-v2/store',
-            user='secrets_v2',
+            user=self.name(),
             SECRETS_V2_MASTER_KEY=pp,
             ETCDCTL_ENDPOINTS=','.join(self.etcd_endpoints),
         )
@@ -3316,7 +3320,7 @@ class ClusterMap:
 
             yield {
                 'host': hn,
-                'serv': SftpD(p['sftp_d'], 'geesefs'),
+                'serv': SftpD(p['sftp_d'], 'geesefs', f"http://127.0.0.1:{p['s3_front']}"),
             }
 
             yield {
@@ -4090,8 +4094,8 @@ def do(code):
         'fedora_mirror': 2030,
         'samogon_bot': 2004,
         'job_scheduler': 2005,
-        'secrets_v2': 1028,
-        'grafana': 1094,
+        'secrets_v2': 2031,
+        'grafana': 2032,
         'federator': 2000,
         'samogon': 2001,
         'loki': 2002,
@@ -4124,6 +4128,12 @@ def do(code):
     for i in range(gorn_max):
         ports[f'gorn_{i}'] = 9000 + i
         users[f'gorn_{i}'] = 1100 + i
+
+    uid_owner = {}
+    for name, uid in users.items():
+        if uid in uid_owner:
+            raise ValueError(f'UID {uid} assigned to both {uid_owner[uid]} and {name}')
+        uid_owner[uid] = name
 
     by_name = dict()
 
