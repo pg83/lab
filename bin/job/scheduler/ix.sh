@@ -9,8 +9,10 @@ bin/ix/timeout
 bin/minio/patched/client
 bin/job/scheduler/scripts
 bin/molot/complete
+bin/molot/pg/warm
 
 bin/molot/complete/cron
+bin/molot/pg/warm/cron
 bin/molot/stats/cron
 bin/etcd/backup/cron
 bin/etcd/defrag/cron
@@ -31,6 +33,7 @@ bin/mc/gc/cron(root=/gorn/quay_sync,hours=2)
 bin/mc/gc/cron(root=/gorn/modelscope_sync,hours=2)
 bin/mc/gc/cron(root=/gorn/molot,hours=1)
 bin/mc/gc/cron(root=/gorn/molot_complete,hours=1)
+bin/mc/gc/cron(root=/gorn/molot_pg_warm,hours=24)
 bin/mc/gc/cron(root=/gorn/molot_stats,hours=24)
 bin/mc/gc/cron(root=/gorn/etcd_defrag,hours=24)
 bin/mc/gc/cron(root=/gorn/mirror_fetch,hours=1)
