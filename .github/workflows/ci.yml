@@ -33,6 +33,9 @@ jobs:
       - name: Class source hash
         run: python3 tst/test_class_hash.py
 
+      - name: SSH tunnels
+        run: python3 -m unittest tst.test_ssh_tunnels
+
       - name: Artifact server
         run: python3 -m unittest tst.test_artifacts
 

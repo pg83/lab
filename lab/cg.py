@@ -68,21 +68,18 @@ SSH_TUNNELS = [
         'keyn': '/tunnel/ssh_ampere_tunnel',
         'addr': 'mudak@45.11.171.78',
         'port': 22,
-        'tout': 600,
     },
     {
         'key': 'ssh_cz_tunnel',
         'keyn': '/tunnel/ssh_cz_tunnel',
         'addr': 'root@176.74.218.69',
         'port': 22,
-        'tout': 600,
     },
     {
         'key': 'ssh_oracle_tunnel',
         'keyn': '/tunnel/ssh_ampere_tunnel',
         'addr': 'ubuntu@o3pg.7mind.io',
         'port': 22,
-        'tout': 600,
     },
 ]
 
@@ -469,13 +466,15 @@ class SocksProxy:
 
 
 class SshTunnel:
-    def __init__(self, port, addr, keyn, user, rport, tout):
+    period = 3600
+
+    def __init__(self, port, addr, keyn, user, rport, restart_offset):
         self.port = port
         self.addr = addr
         self.keyn = keyn
         self._usr = user
         self.rport = rport
-        self.tout = tout
+        self.restart_offset = restart_offset
 
     def name(self):
         return self._usr
@@ -496,20 +495,23 @@ class SshTunnel:
 
         os.chmod('key', 0o400)
 
-        tout = int((random.random() + 0.5) * self.tout)
+        exec_into(*self.command())
 
-        args = [
-            'timeout', str(tout) + 's',
+    def command(self):
+        # Always target the next hourly slot, even after an early disconnect.
+        remaining = self.period - (int(time.time()) - self.restart_offset) % self.period
+        return [
+            'timeout', f'{remaining}s',
             'ssh', '-q',
             '-p', str(self.rport),
+            '-o', 'ServerAliveInterval=15',
+            '-o', 'ServerAliveCountMax=3',
             '-o', 'StrictHostKeyChecking no',
             '-i', 'key',
             '-D', self.port,
             '-N',
             self.addr,
         ]
-
-        exec_into(*args)
 
 
 class SftpD:
@@ -3304,7 +3306,7 @@ class ClusterMap:
                 ),
             }
 
-        for h in self.conf['hosts']:
+        for lab_index, h in enumerate(self.conf['hosts']):
             hn = h['hostname']
 
             for i in range(0, HEAT[hn]):
@@ -3448,8 +3450,11 @@ class ClusterMap:
 
             all_s5s = []
 
-            for tun in SSH_TUNNELS:
+            # Interleave labs so the exits on each lab rotate 20 minutes apart.
+            lab_count = len(self.conf['hosts'])
+            for i, tun in enumerate(SSH_TUNNELS):
                 k = tun['key']
+                slot = i * lab_count + lab_index
 
                 yield {
                     'host': hn,
@@ -3459,7 +3464,7 @@ class ClusterMap:
                         tun['keyn'],
                         k,
                         tun['port'],
-                        tun['tout'],
+                        slot * SshTunnel.period // (lab_count * len(SSH_TUNNELS)),
                     ),
                 }
 
