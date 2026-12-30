@@ -3353,7 +3353,7 @@ class ClusterMap:
             }
 
             # Volatile leases, Loki ring and dedup. Roll one voter at a time.
-            if hn in ('lab1',):
+            if hn in ('lab1', 'lab2'):
                 yield {
                     'host': hn,
                     'serv': EtcdRam(
