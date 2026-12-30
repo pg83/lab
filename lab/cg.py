@@ -1273,9 +1273,7 @@ class GornBase:
     def run(self):
         cfg = self.config()
 
-        # Temporary drain barrier while the three hosts upgrade from 39.
-        if not os.path.exists('/var/run/gorn-legacy'):
-            cfg['queue'] = self.queue_config()
+        cfg['queue'] = self.queue_config()
 
         with memfd('conf') as fn:
             with open(fn, 'w') as f:
@@ -2286,6 +2284,74 @@ class EtcdEphemeral:
                   MC_HOST_minio=mc_host)
 
 
+class EtcdRam:
+    def __init__(self, peers, port_peer, port_client, hostname, etcid,
+                 peer_addr, client_addr, user_name, cluster_state, data_dir,
+                 registry):
+        self.peers = peers
+        self.port_peer = port_peer
+        self.port_client = port_client
+        self.hostname = hostname
+        self.etcid = etcid
+        self.peer_addr = peer_addr
+        self.client_addr = client_addr
+        self.user_name = user_name
+        self.cluster_state = cluster_state
+        self.data_dir = data_dir
+        self.registry = registry
+
+    def name(self):
+        return self.user_name
+
+    def user(self):
+        return self.user_name
+
+    def pkgs(self):
+        yield {'pkg': 'bin/etcd/ephemeral'}
+
+    def it_all(self):
+        for x in self.peers:
+            yield f'{x["hostname"]}=http://{x["ip"]}:{self.port_peer}'
+
+    def prom_jobs(self):
+        yield {
+            'job_name': self.name(),
+            'static_configs': [{'targets': [f'{self.client_addr}:{self.port_client}']}],
+        }
+
+    def run(self):
+        os.makedirs(self.data_dir, exist_ok=True)
+
+        if 'ETCDCTL_ENDPOINTS' in os.environ:
+            os.environ.pop('ETCDCTL_ENDPOINTS')
+
+        etcd_argv = [
+            '--name', self.hostname,
+            '--data-dir', self.data_dir,
+            '--initial-advertise-peer-urls',
+            f'http://{self.peer_addr}:{self.port_peer}',
+            '--listen-peer-urls',
+            f'http://{self.peer_addr}:{self.port_peer}',
+            '--listen-client-urls',
+            f'http://{self.client_addr}:{self.port_client}',
+            '--advertise-client-urls',
+            f'http://{self.client_addr}:{self.port_client}',
+            '--initial-cluster-token', self.etcid,
+            '--initial-cluster', ','.join(self.it_all()),
+            '--initial-cluster-state', self.cluster_state,
+            '--auto-compaction-mode', 'periodic',
+            '--auto-compaction-retention', '1h',
+            '--quota-backend-bytes', str(8 * 1024 * 1024 * 1024),
+            '--grpc-keepalive-min-time', '1s',
+            '--heartbeat-interval', '1000',
+            '--election-timeout', '10000',
+            '--warning-apply-duration', '2s',
+        ]
+
+        exec_into('etcd_wrap', '--registry', self.registry, '--', 'etcd', *etcd_argv,
+                  PATH='/bin', HOME=os.getcwd(), TMPDIR=os.getcwd())
+
+
 class Federator:
     # Per-host aggregator: scrapes /federate from every Collector.
     def __init__(self, port, collector_port, hosts):
@@ -3286,28 +3352,46 @@ class ClusterMap:
                 ),
             }
 
-            # Tmpfs etcd: gorn queue, Loki ring, all session locks, dedup keys.
-            yield {
-                'host': hn,
-                'serv': EtcdEphemeral(
-                    all_etc_3,
-                    p['etcd_3_peer'],
-                    p['etcd_3_client'],
-                    hn,
-                    'etcd_3',
-                    h['gofra']['ip'],
-                    '127.0.0.1',
-                    'etcd_3',
-                    'existing',
-                    data_dir='/var/run/etcd_3/data',
-                    backup_uri=f'minio/etcd/3/{hn}.tar.zstd',
-                    timeout_sec=12 * 3600,
-                    jitter_sec=6 * 3600,
-                    s3_endpoint=f"http://127.0.0.1:{p['s3_front']}",
-                    s3_user_key='/s3/iam/etcd/key',
-                    s3_pass_key='/s3/iam/etcd/secret',
-                ),
-            }
+            # Volatile leases, Loki ring and dedup. Roll one voter at a time.
+            if hn in ('lab1',):
+                yield {
+                    'host': hn,
+                    'serv': EtcdRam(
+                        all_etc_3,
+                        p['etcd_3_peer'],
+                        p['etcd_3_client'],
+                        hn,
+                        'etcd_3',
+                        h['gofra']['ip'],
+                        '127.0.0.1',
+                        'etcd_3',
+                        'existing',
+                        data_dir='/var/run/etcd_3/data',
+                        registry=f"http://127.0.0.1:{p['etcd_1_client']}",
+                    ),
+                }
+            else:
+                yield {
+                    'host': hn,
+                    'serv': EtcdEphemeral(
+                        all_etc_3,
+                        p['etcd_3_peer'],
+                        p['etcd_3_client'],
+                        hn,
+                        'etcd_3',
+                        h['gofra']['ip'],
+                        '127.0.0.1',
+                        'etcd_3',
+                        'existing',
+                        data_dir='/var/run/etcd_3/data',
+                        backup_uri=f'minio/etcd/3/{hn}.tar.zstd',
+                        timeout_sec=12 * 3600,
+                        jitter_sec=6 * 3600,
+                        s3_endpoint=f"http://127.0.0.1:{p['s3_front']}",
+                        s3_user_key='/s3/iam/etcd/key',
+                        s3_pass_key='/s3/iam/etcd/secret',
+                    ),
+                }
             # The s3 store's own etcd: keys, repair queues, buckets. On disk.
             yield {
                 'host': hn,
@@ -3566,7 +3650,7 @@ class ClusterMap:
                     'nebula_host': key_host,
                 })
 
-        # gorn → etcd_3 (tmpfs); avoids etcd_1 slow-fsync killing keepalive.
+        # Election leases use tmpfs. The wrapped key lives on persistent etcd_1.
         gorn_etcd = [f"127.0.0.1:{p['etcd_3_client']}"]
 
         for hn in GORN_N:

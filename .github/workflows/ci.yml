@@ -39,6 +39,12 @@ jobs:
       - name: Scheduled etcd snapshots
         run: python3 -m unittest tst.test_etcd_snapshot
 
+      - name: Ephemeral etcd membership
+        run: python3 -m unittest tst.test_ephemeral
+
+      - name: Gorn queue keys
+        run: python3 -m unittest tst.test_gorn_queue
+
       - name: Artifact server
         run: python3 -m unittest tst.test_artifacts
 
