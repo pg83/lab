@@ -2029,7 +2029,6 @@ class EtcdPrivate:
         self.user_name = user_name
         # `new` to bootstrap; flip to `existing` once all members are up.
         self.cluster_state = cluster_state
-        # tmpfs override for etcd_3; only safe restart is cold-start of all 3.
         self._data_dir = data_dir
 
     def name(self):
@@ -2188,100 +2187,6 @@ class EtcdOnPart(EtcdPrivate):
                 f.write(script)
 
             exec_into('/bin/unshare', '-m', '/bin/sh', ss, PATH='/bin')
-
-
-class EtcdEphemeral:
-    # tmpfs etcd; bin/etcd/wrap tars data_dir to MinIO across restarts.
-    # Genesis: wrapper no-ops until admin seeds the first backup.
-    def __init__(self, peers, port_peer, port_client, hostname, etcid,
-                 peer_addr, client_addr, user_name, cluster_state, data_dir,
-                 backup_uri, timeout_sec, jitter_sec, s3_endpoint,
-                 s3_user_key, s3_pass_key):
-        self.peers = peers
-        self.port_peer = port_peer
-        self.port_client = port_client
-        self.hostname = hostname
-        self.etcid = etcid
-        self.peer_addr = peer_addr
-        self.client_addr = client_addr
-        self.user_name = user_name
-        self.cluster_state = cluster_state
-        self.data_dir = data_dir
-        self.backup_uri = backup_uri
-        self.timeout_sec = timeout_sec
-        self.jitter_sec = jitter_sec
-        self.s3_endpoint = s3_endpoint
-        self.s3_user_key = s3_user_key
-        self.s3_pass_key = s3_pass_key
-
-    def name(self):
-        return self.user_name
-
-    def user(self):
-        return self.user_name
-
-    def pkgs(self):
-        yield {'pkg': 'bin/etcd/wrap'}
-
-    def it_all(self):
-        for x in self.peers:
-            yield f'{x["hostname"]}=http://{x["ip"]}:{self.port_peer}'
-
-    def prom_jobs(self):
-        yield {
-            'job_name': self.name(),
-            'static_configs': [{'targets': [f'{self.client_addr}:{self.port_client}']}],
-        }
-
-    def run(self):
-        os.makedirs(self.data_dir, exist_ok=True)
-
-        if 'ETCDCTL_ENDPOINTS' in os.environ:
-            os.environ.pop('ETCDCTL_ENDPOINTS')
-
-        aws_key = get_key(self.s3_user_key).decode().strip()
-        aws_secret = get_key(self.s3_pass_key).decode().strip()
-        scheme, host = self.s3_endpoint.split('://', 1)
-        mc_host = f'{scheme}://{aws_key}:{aws_secret}@{host}'
-
-        etcd_argv = [
-            '--name', self.hostname,
-            '--data-dir', self.data_dir,
-            '--initial-advertise-peer-urls',
-            f'http://{self.peer_addr}:{self.port_peer}',
-            '--listen-peer-urls',
-            f'http://{self.peer_addr}:{self.port_peer}',
-            '--listen-client-urls',
-            f'http://{self.client_addr}:{self.port_client}',
-            '--advertise-client-urls',
-            f'http://{self.client_addr}:{self.port_client}',
-            '--initial-cluster-token', self.etcid,
-            '--initial-cluster', ','.join(self.it_all()),
-            '--initial-cluster-state', self.cluster_state,
-            '--auto-compaction-mode', 'periodic',
-            '--auto-compaction-retention', '1h',
-            '--quota-backend-bytes', str(8 * 1024 * 1024 * 1024),
-            '--grpc-keepalive-min-time', '1s',
-            '--heartbeat-interval', '1000',
-            '--election-timeout', '10000',
-            '--warning-apply-duration', '2s',
-        ]
-
-        wrap_argv = [
-            'etcd_wrap',
-            '--data-dir', self.data_dir,
-            '--backup-uri', self.backup_uri,
-            '--timeout', str(self.timeout_sec),
-            '--jitter', str(self.jitter_sec),
-            '--', 'etcd',
-        ]
-
-        # No user=: runpy is already etcd_3; su-exec would trip CAP_SETGID.
-        exec_into(*wrap_argv, *etcd_argv,
-                  PATH='/bin',
-                  HOME=os.getcwd(),
-                  TMPDIR=os.getcwd(),
-                  MC_HOST_minio=mc_host)
 
 
 class EtcdRam:
@@ -3352,46 +3257,23 @@ class ClusterMap:
                 ),
             }
 
-            # Volatile leases, Loki ring and dedup. Roll one voter at a time.
-            if hn in ('lab1', 'lab2'):
-                yield {
-                    'host': hn,
-                    'serv': EtcdRam(
-                        all_etc_3,
-                        p['etcd_3_peer'],
-                        p['etcd_3_client'],
-                        hn,
-                        'etcd_3',
-                        h['gofra']['ip'],
-                        '127.0.0.1',
-                        'etcd_3',
-                        'existing',
-                        data_dir='/var/run/etcd_3/data',
-                        registry=f"http://127.0.0.1:{p['etcd_1_client']}",
-                    ),
-                }
-            else:
-                yield {
-                    'host': hn,
-                    'serv': EtcdEphemeral(
-                        all_etc_3,
-                        p['etcd_3_peer'],
-                        p['etcd_3_client'],
-                        hn,
-                        'etcd_3',
-                        h['gofra']['ip'],
-                        '127.0.0.1',
-                        'etcd_3',
-                        'existing',
-                        data_dir='/var/run/etcd_3/data',
-                        backup_uri=f'minio/etcd/3/{hn}.tar.zstd',
-                        timeout_sec=12 * 3600,
-                        jitter_sec=6 * 3600,
-                        s3_endpoint=f"http://127.0.0.1:{p['s3_front']}",
-                        s3_user_key='/s3/iam/etcd/key',
-                        s3_pass_key='/s3/iam/etcd/secret',
-                    ),
-                }
+            # Volatile leases, Loki ring and dedup.
+            yield {
+                'host': hn,
+                'serv': EtcdRam(
+                    all_etc_3,
+                    p['etcd_3_peer'],
+                    p['etcd_3_client'],
+                    hn,
+                    'etcd_3',
+                    h['gofra']['ip'],
+                    '127.0.0.1',
+                    'etcd_3',
+                    'existing',
+                    data_dir='/var/run/etcd_3/data',
+                    registry=f"http://127.0.0.1:{p['etcd_1_client']}",
+                ),
+            }
             # The s3 store's own etcd: keys, repair queues, buckets. On disk.
             yield {
                 'host': hn,
