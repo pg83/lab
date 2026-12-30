@@ -5,11 +5,11 @@ bin/go/lang/25
 {% endblock %}
 
 {% block go_url %}
-https://github.com/pg83/gorn/archive/refs/tags/39.tar.gz
+https://github.com/pg83/gorn/archive/refs/tags/40.tar.gz
 {% endblock %}
 
 {% block go_sha %}
-93f58799ee850ed0881f4c8de084e5d5090873d3e638ad85fdd4a622366884e3
+b63d03ab556bbc0c6067691e315e8960f7b8872334e55cecfc03fc86a6bbc6b2
 {% endblock %}
 
 {% block go_bins %}

@@ -1254,8 +1254,28 @@ class GornBase:
             },
         }
 
+    def queue_config(self):
+        master = self.subcommand() == 'serve'
+        args = ['gorn', 'queue-key', '--etcd', self.s3['key_endpoint']]
+
+        if not master:
+            args.append('--rpc')
+
+        key = subprocess.check_output(
+            args, input=get_key('/codex/auth/key'), timeout=45,
+        ).decode().strip()
+
+        if not re.fullmatch('[a-f0-9]{64}', key):
+            raise ValueError('invalid Gorn queue key')
+
+        return {'key' if master else 'control_key': key}
+
     def run(self):
         cfg = self.config()
+
+        # Temporary drain barrier while the three hosts upgrade from 39.
+        if not os.path.exists('/var/run/gorn-legacy'):
+            cfg['queue'] = self.queue_config()
 
         with memfd('conf') as fn:
             with open(fn, 'w') as f:
@@ -3556,6 +3576,7 @@ class ClusterMap:
                 'endpoint': f"http://127.0.0.1:{p['s3_front']}",
                 'region': 'minio',
                 'bucket': 'gorn',
+                'key_endpoint': f"127.0.0.1:{p['etcd_1_client']}",
                 'use_path_style': True,
             }
 
